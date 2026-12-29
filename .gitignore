@@ -1,0 +1,8 @@
+__pycache__/
+tools/
+tools_prev/
+config.json
+*.log
+dist/
+build/
+*.spec
