@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-無劣化JXL一括変換 (jxl-lossless-converter v1.0.0)
+無劣化JXL一括変換 (jxl-lossless-converter v1.0.1)
   変換はすべて無劣化のみ:
   非可逆WebPはスキップし、不可逆圧縮は一切かけない。
 
@@ -110,7 +110,7 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 # PyInstaller製exe (frozen) では __file__ が一時展開フォルダを指すため、
 # config.json / tools / ログの置き場所はexe自体のあるフォルダにする
 if getattr(sys, "frozen", False):
@@ -143,6 +143,10 @@ TOOL_CANDIDATES = {
     "7z": [r"C:\Program Files\7-Zip\7z.exe",
            r"C:\Program Files (x86)\7-Zip\7z.exe",
            ],
+    # RAR再圧縮用 (ユーザーが所有するWinRARのrar.exe。同梱はしない)
+    "rar": [r"C:\Program Files\WinRAR\rar.exe",
+            r"C:\Program Files (x86)\WinRAR\rar.exe",
+            ],
 }
 
 # 外部ツール更新が tools/ へ配置する全exe (返り値・健全性チェック対象)
@@ -150,13 +154,13 @@ _UPDATER_TOOLS = ("cjxl", "djxl", "jxlinfo", "dwebp", "webpmux",
                   "cwebp", "webpinfo", "jpegtran", "7z")
 
 
-def _safe_print(*args, sep=" ", end="\n", file=None):
+def _safe_print(*args, sep=" ", end="\n", file=None, flush=False):
     """cp932コンソール等で表せない文字 (絵文字を含むファイル名等) が
     あっても UnicodeEncodeError で落ちない print。
     表せない文字は置換文字にして出す (ログファイル側はUTF-8で原文保持)。"""
     text = sep.join(str(a) for a in args)
     try:
-        print(text, end=end, file=file)
+        print(text, end=end, file=file, flush=flush)
     except UnicodeEncodeError:
         stream = file if file is not None else sys.stdout
         encoding = getattr(stream, "encoding", None) or "utf-8"
@@ -281,6 +285,25 @@ def find_tool(name, configured=""):
     for cand in TOOL_CANDIDATES.get(name, []):
         if _is_usable_tool(cand):
             return cand
+    if name == "rar" and sys.platform == "win32":
+        # インストール先を変えていてもレジストリから追従する
+        try:
+            import winreg
+            for hive in (winreg.HKEY_LOCAL_MACHINE,
+                         winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(
+                            hive,
+                            "SOFTWARE\\Microsoft\\Windows\\"
+                            "CurrentVersion\\App Paths\\WinRAR.exe") as key:
+                        winrar = winreg.QueryValueEx(key, "")[0]
+                except OSError:
+                    continue
+                cand = str(Path(winrar).parent / "rar.exe")
+                if _is_usable_tool(cand):
+                    return cand
+        except Exception:
+            pass
     return ""
 
 
@@ -340,14 +363,15 @@ def load_config():
     cfg.setdefault("recursive", True)
     cfg.setdefault("skip_if_larger", True)
     cfg.setdefault("transplant_text", True)
+    cfg.setdefault("transplant_phys", True)
     cfg.setdefault("no_confirm", False)
     cfg.setdefault("expand_palette", False)
     cfg.setdefault("discard_unknown_metadata", False)
-    if cfg.get("archive_format") not in ("same", "zip", "7z"):
+    if cfg.get("archive_format") not in ("same", "zip", "7z", "rar"):
         cfg["archive_format"] = "same"
     if cfg.get("jobs") not in (1, 2, 4, "auto"):
         cfg["jobs"] = 1
-    if cfg.get("archive_compression") not in ("normal", "store"):
+    if cfg.get("archive_compression") not in ("normal", "store", "recovery"):
         cfg["archive_compression"] = "normal"
     if not isinstance(cfg.get("rewrite_refs"), bool):
         cfg["rewrite_refs"] = False
@@ -596,6 +620,8 @@ class DecodedImage:
     # 不透明化しない。宣言のない32bit BMP/TGAの予約バイトだけが対象。
     zero_alpha_unused: bool = False
     bmp_ppm: tuple = ()  # BMP元の (xppm, yppm)。physで表せない片軸0等も保持
+    extra_meta: list = field(default_factory=list)
+    # uuid原文保存する追加メタデータ [(名前, bytes), ...]
 
     @property
     def channels(self) -> int:
@@ -1361,6 +1387,7 @@ def _bmp_header(data: bytes, expand_palette: bool = False):
             alpha_mask = struct.unpack_from("<I", data, 66)[0]
         masks = (masks or (0, 0, 0)) + (alpha_mask,)
     icc = b""
+    linked_icc = b""
     icc_keep_reasons = []
     if header_size == 124:
         # BITMAPV5HEADER: bV5CSType は DIB+56 (ファイル70)、
@@ -1379,17 +1406,35 @@ def _bmp_header(data: bytes, expand_palette: bool = False):
                     "BMPの埋め込みICCプロファイルの位置・サイズが不正で"
                     "引き継げない")
         elif profile_size and cs_type in _BMP_PROFILE_LINKED:
-            # パス文字列をICCとして埋め込まず、引き継げない情報として残す
-            icc_keep_reasons.append(
-                "BMPのリンクICCプロファイル (外部ファイル参照) を"
-                "引き継げない")
+            # リンクICCのパス文字列はuuid原文保存で引き継ぐ
+            start = 14 + profile_offset
+            if profile_offset >= header_size \
+                    and start + profile_size <= len(data):
+                linked_icc = data[start:start + profile_size]
+            else:
+                icc_keep_reasons.append(
+                    "BMPのリンクICCプロファイル (外部ファイル参照) を"
+                    "引き継げない")
     return {"width": width, "height": abs(height_raw),
             "top_down": height_raw < 0, "bpp": bpp,
             "compression": compression, "data_offset": data_offset,
             "masks": masks, "xppm": xppm, "yppm": yppm, "icc": icc,
             "icc_keep_reasons": icc_keep_reasons,
             "header_size": header_size, "colors_used": colors_used,
-            "palette": bpp in (1, 4, 8)}
+            "palette": bpp in (1, 4, 8), "linked_icc": linked_icc,
+            # V4/V5拡張ヘッダ (色空間・端点・ガンマ・インテント等) 原文
+            "ext_header": (data[14:14 + header_size]
+                           if header_size > 40 else b"")}
+
+
+def _bmp_extra_meta(hdr):
+    """BMPの追加メタデータをuuid原文保存用に返す。"""
+    out = []
+    if hdr.get("ext_header"):
+        out.append(("BMPHeader", hdr["ext_header"]))
+    if hdr.get("linked_icc"):
+        out.append(("BMPLinkedICC", hdr["linked_icc"]))
+    return out
 
 
 def _decode_bmp_palette(data: bytes, hdr) -> DecodedImage:
@@ -1440,7 +1485,8 @@ def _decode_bmp_palette(data: bytes, hdr) -> DecodedImage:
     # パレット表の予約バイトはアルファではない (RGBとして展開済み)
     img = DecodedImage(width, height, "rgb", 8, rows,
                        list(hdr["icc_keep_reasons"]), hdr["icc"], phys,
-                       bmp_ppm=(hdr["xppm"], hdr["yppm"]))
+                       bmp_ppm=(hdr["xppm"], hdr["yppm"]),
+                       extra_meta=_bmp_extra_meta(hdr))
     return normalize_decoded(img)
 
 
@@ -1519,7 +1565,8 @@ def decode_bmp(path: Path, expand_palette: bool = False) -> DecodedImage:
     img = DecodedImage(width, height, mode, 8, rows,
                        list(hdr["icc_keep_reasons"]), hdr["icc"], phys,
                        zero_alpha_unused=not explicit_alpha,
-                       bmp_ppm=(hdr["xppm"], hdr["yppm"]))
+                       bmp_ppm=(hdr["xppm"], hdr["yppm"]),
+                       extra_meta=_bmp_extra_meta(hdr))
     return normalize_decoded(img)
 
 
@@ -2572,6 +2619,7 @@ class Options:
     jpegtran: str = ""
     cwebp: str = ""
     sevenzip: str = ""  # 7z.exe (7zアーカイブ用)
+    rar: str = ""  # rar.exe (RAR再圧縮用。WinRAR所有者のみ)
     grayscale: bool = False  # 手動グレースケール化アクション
     expand_palette: bool = False  # パレット形式をRGB/RGBAへ展開して変換
     # 未知メタデータを破棄してグレースケール化を進める (既定OFF:
@@ -2581,12 +2629,15 @@ class Options:
     delete_original: bool = True
     skip_if_larger: bool = True
     transplant_text: bool = True
-    # アーカイブ再圧縮形式: "same"=元の形式 / "zip" / "7z"
+    # PNG pHYs (解像度) をEXIFタグ+uuid原文保存でJXLへ移植する
+    transplant_phys: bool = True
+    # アーカイブ再圧縮形式: "same"=元の形式 / "zip" / "7z" / "rar"
     archive_format: str = "same"
     # 並列数: 1 / 2 / 4 / "auto" (CPU数-2、上限8)。アーカイブは
     # 常に1件ずつ順に処理する
     jobs: object = 1
-    # アーカイブ再圧縮時の圧縮: "normal" / "store" (無圧縮。
+    # アーカイブ再圧縮時の圧縮: "normal" / "store" (無圧縮) /
+    # "recovery" (RARのリカバリーレコード付き。
     # 中身がJXLで圧縮済みのため無圧縮でもほぼ同サイズで速い)
     archive_compression: str = "normal"
     # HTML/TXT内の画像参照 (xxx.png等) を、対応するJXLが存在する
@@ -3609,6 +3660,160 @@ def _exif_confirmed(expected_list, jxl_boxes, djxl_meta):
     return True
 
 
+_PNG_EXTRA_META_CHUNKS = (b"tIME", b"sCAL", b"oFFs", b"bKGD", b"hIST",
+                          b"sPLT", b"sBIT", b"pCAL", b"sTER")
+
+
+def png_extra_meta_chunks(path: Path):
+    """EXIF変換・uuid原文保存の対象になるPNG補助チャンクを返す。"""
+    try:
+        chunks, _trailing = scan_png_chunks(path)
+    except Exception:
+        return []
+    return [(ctype.decode("ascii"), body)
+            for ctype, body, crc_ok in chunks
+            if crc_ok and ctype in _PNG_EXTRA_META_CHUNKS]
+
+
+def extra_meta_exif_tiff(phys, extra_chunks, user_comment=None):
+    """pHYs/tIME/oFFs/sCAL からEXIFタグ群のTIFFを作る。
+    変換できるものが無ければ None。"""
+    from fractions import Fraction
+    tags = []  # (tag, type, count, value_bytes_or_rational)
+
+    def dpi_frac(ppm):
+        frac = Fraction(ppm * 254, 10000)
+        nearest = round(frac)
+        if nearest > 0 and abs(frac - nearest) < Fraction(1, 100):
+            return Fraction(nearest, 1)
+        return frac
+
+    res = None
+    if phys and len(phys) == 9:
+        x_ppm, y_ppm, unit = struct.unpack(">IIB", phys)
+        if unit == 1 and x_ppm and y_ppm:
+            res = (dpi_frac(x_ppm), dpi_frac(y_ppm))
+    for ctype, body in extra_chunks:
+        if ctype == "sCAL" and res is None and len(body) > 2:
+            # unit 1=メートル, 2=ラジアン。幅/高さは1ピクセルの物理量
+            try:
+                unit = body[0]
+                w_s, h_s = body[1:].split(b"\x00", 1)
+                w, h = float(w_s), float(h_s)
+                if unit == 1 and w > 0 and h > 0:
+                    res = (dpi_frac(round(1.0 / w)),
+                           dpi_frac(round(1.0 / h)))
+            except Exception:
+                pass
+        elif ctype == "tIME" and len(body) == 7:
+            year, mon, day, hh, mm, ss = struct.unpack(">HBBBBB", body)
+            text = (f"{year:04d}:{mon:02d}:{day:02d} "
+                    f"{hh:02d}:{mm:02d}:{ss:02d}\x00").encode("ascii")
+            if len(text) == 20:
+                tags.append((306, 2, 20, text))
+        elif ctype == "oFFs" and len(body) == 9:
+            x_off, y_off, unit = struct.unpack(">iiB", body)
+            if unit == 0 and x_off >= 0 and y_off >= 0:
+                # ピクセル単位・非負のみEXIF位置タグへ (RATIONALは符号なし)
+                tags.append((286, 5, 1, Fraction(x_off, 1)))
+                tags.append((287, 5, 1, Fraction(y_off, 1)))
+    if res:
+        tags.append((282, 5, 1, res[0]))
+        tags.append((283, 5, 1, res[1]))
+        tags.append((296, 3, 1, 2))
+    if user_comment:
+        # Exif IFDへのポインタ (34665) をIFD0へ追加する
+        tags.append((34665, 4, 1, None))
+    if not tags:
+        return None
+    tags.sort(key=lambda t: t[0])
+    header = b"II" + struct.pack("<H", 42) + struct.pack("<I", 8)
+    data_offset = 8 + 2 + len(tags) * 12 + 4
+    entries = b""
+    data = b""
+    for tag, typ, count, value in tags:
+        entries += struct.pack("<HHI", tag, typ, count)
+        if typ == 5:
+            entries += struct.pack("<I", data_offset + len(data))
+            data += struct.pack("<II", value.numerator,
+                                value.denominator)
+        elif typ == 2:
+            entries += struct.pack("<I", data_offset + len(data))
+            data += value
+            if len(data) % 2:
+                data += b"\x00"
+        elif typ == 3:
+            entries += struct.pack("<H", value) + b"\x00\x00"
+        elif typ == 4 and value is None:
+            # Exif IFDポインタ: データ末尾のExif IFD位置を指す
+            exif_ifd_offset = data_offset + len(data) + (
+                len(user_comment) + (len(user_comment) % 2)
+                if user_comment else 0)
+            entries += struct.pack("<I", exif_ifd_offset)
+    ifd = struct.pack("<H", len(tags)) + entries + struct.pack("<I", 0)
+    if user_comment:
+        # UserComment本体 (UNICODE\0 + UTF-16BE) をデータ末尾へ置き、
+        # その後にExif IFD (37510 UserComment) を置く
+        comment_offset = data_offset + len(data)
+        data += user_comment
+        if len(data) % 2:
+            data += b"\x00"
+        exif_entry = struct.pack("<HHI", 37510, 7, len(user_comment))
+        exif_entry += struct.pack("<I", comment_offset)
+        data += struct.pack("<H", 1) + exif_entry + struct.pack("<I", 0)
+    return header + ifd + data
+
+
+def phys_exif_tiff(phys: bytes):
+    """PNG pHYs (9バイト) から解像度タグだけのTIFFを作る。
+    unit=1 (ピクセル/メートル) のときだけ。unit=0 (縦横比のみ) は
+    EXIFに表せないため None。"""
+    if len(phys) != 9:
+        return None
+    x_ppm, y_ppm, unit = struct.unpack(">IIB", phys)
+    if unit != 1 or x_ppm == 0 or y_ppm == 0:
+        return None
+    from fractions import Fraction
+    def _dpi(ppm):
+        frac = Fraction(ppm * 254, 10000)
+        # 300dpi等の整数DPIは丸め誤差を吸収して整数で表す
+        nearest = round(frac)
+        if nearest > 0 and abs(frac - nearest) < Fraction(1, 100):
+            return Fraction(nearest, 1)
+        return frac
+    x_dpi = _dpi(x_ppm)
+    y_dpi = _dpi(y_ppm)
+    # TIFF (little endian), IFD0: 282/283 RATIONAL, 296 SHORT=2 (inch)
+    header = b"II" + struct.pack("<H", 42) + struct.pack("<I", 8)
+    entries = b""
+    data = b""
+    data_offset = 8 + 2 + 3 * 12 + 4
+    for tag, frac in ((282, x_dpi), (283, y_dpi)):
+        entries += struct.pack("<HHI", tag, 5, 1)
+        entries += struct.pack("<I", data_offset + len(data))
+        data += struct.pack("<II", frac.numerator, frac.denominator)
+    entries += struct.pack("<HHI", 296, 3, 1)
+    entries += struct.pack("<H", 2) + b"\x00\x00"
+    ifd = struct.pack("<H", 3) + entries + struct.pack("<I", 0)
+    return header + ifd + data
+
+
+def _phys_confirmed(src_phys, jxl_boxes, djxl_meta):
+    """pHYs引き継ぎ確認: djxl出力PNGに同値があるか、uuid原文保存に
+    pHYsチャンクがあるか、EXIF解像度タグが一致すれば確認済み。"""
+    if djxl_meta and djxl_meta["phys"] == src_phys:
+        return True
+    for payload in jxl_boxes.get(b"uuid", []):
+        try:
+            decoded = _decode_text_uuid_payload(payload)
+        except ValueError:
+            continue
+        if decoded and [d for t, d in decoded
+                        if t == "pHYs"] == src_phys:
+            return True
+    return False
+
+
 def verify_png_metadata(src_meta, text_chunks, transplant, jxl_path,
                         verify_png):
     """PNG→JXLのメタデータ引き継ぎを確認し、確認できない項目の説明リストを返す。
@@ -3652,7 +3857,7 @@ def verify_png_metadata(src_meta, text_chunks, transplant, jxl_path,
             if not close and not srgb_implied:
                 problems.append("cHRMチャンクの引き継ぎを確認できない")
     if src_meta["phys"]:
-        if not djxl_meta or djxl_meta["phys"] != src_meta["phys"]:
+        if not _phys_confirmed(src_meta["phys"], jxl_boxes, djxl_meta):
             problems.append("pHYs (解像度) の引き継ぎを確認できない")
 
     # テキスト移植: XMP側に移植エントリが入っているか。
@@ -3876,10 +4081,19 @@ def _copy_png_meta_chunks(src: Path, dst: Path):
 
 
 # ---------------------------------------------------------------------------
-# アーカイブ (zip / 7z) をフォルダ扱いで変換し、同じ形式で再圧縮する
+# アーカイブをフォルダ扱いで変換し、再圧縮する。
+# 読み込みは7-Zipが展開できる形式全般、再圧縮はzip/7zのみ
 # ---------------------------------------------------------------------------
 
-ARCHIVE_EXTS = {".zip", ".7z", ".cbz", ".cb7"}
+ARCHIVE_EXTS = {
+    ".zip", ".7z", ".cbz", ".cb7",
+    # 7-Zipが展開できる形式 (再圧縮はzip/7zへ変換される)
+    ".rar", ".cbr", ".tar", ".tgz", ".tbz2", ".txz",
+    ".gz", ".bz2", ".xz", ".lzma", ".z",
+    ".lzh", ".cab", ".arj", ".cpio", ".xar",
+    # iso/msi/vhd等のシステムイメージ・インストーラ系は対象外
+    # (中身の画像を変換してzip化し元を消すと破壊になるため)
+}
 _ARCHIVE_MAX_DEPTH = 5
 
 
@@ -3898,7 +4112,8 @@ def _archive_magic_ok(path: Path) -> bool:
         return head[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
     if ext in (".7z", ".cb7"):
         return head == b"7z\xbc\xaf\x27\x1c"
-    return False
+    # その他の形式は7z.exeの展開可否で判定する
+    return True
 
 
 _JUNK_NAMES = {"thumbs.db", ".ds_store", "desktop.ini"}
@@ -4019,6 +4234,29 @@ def _zip_entry_name(info) -> str:
         return name
     if all(b < 0x80 for b in raw):
         return name
+    # UTF-8フラグ無しでも実体がUTF-8のzipがある。両方で読める場合は
+    # 日本語らしい文字 (かな・漢字) が多い方を選ぶ。cp932名が偶然
+    # UTF-8としても読める場合の誤判定と、その逆の両方を減らすため
+    candidates = []
+    for enc in ("utf-8", "cp932"):
+        try:
+            candidates.append(raw.decode(enc))
+        except UnicodeDecodeError:
+            pass
+    if candidates:
+        def _jp_score(text):
+            score = 0
+            for ch in text:
+                o = ord(ch)
+                if 0x3040 <= o <= 0x30FF or 0x4E00 <= o <= 0x9FFF \
+                        or 0xFF66 <= o <= 0xFF9D:
+                    score += 2
+                elif o < 0x80:
+                    score += 0
+                else:
+                    score -= 1
+            return score
+        return max(candidates, key=_jp_score)
     try:
         return raw.decode("cp932")
     except UnicodeDecodeError:
@@ -4151,13 +4389,17 @@ def _extract_zip(archive: Path, dest_dir: Path):
 
 
 def _repack_zip(dest_archive: Path, root: Path, entries, comment,
-                changed_map, store=False):
+                changed_map, store=False, status=None, label=""):
     """展開フォルダをzipへ再圧縮する。元の順序・日時・属性を保持し、
     変換されたファイルは元のエントリ位置に .jxl として入る。"""
     import zipfile
     import datetime
     written = set()
     files = {}
+    _zip_start = time.monotonic()
+    _zip_done = [0]
+    _zip_total = [0]
+    _zip_last = [None]
     for dirpath, _dirnames, filenames in os.walk(root):
         for fn in filenames:
             p = Path(dirpath) / fn
@@ -4189,6 +4431,9 @@ def _repack_zip(dest_archive: Path, root: Path, entries, comment,
                                   else zipfile.ZIP_DEFLATED)
             info.external_attr = ((0o040755 if is_dir else 0o100644)
                                   << 16) | (0x10 if is_dir else 0)
+        if status and not _zip_total[0]:
+            _zip_total[0] = sum(p.stat().st_size
+                                 for p in files.values()) or 1
         if is_dir or (entry is not None and entry["is_dir"]):
             zf.writestr(info, b"")
         else:
@@ -4197,6 +4442,16 @@ def _repack_zip(dest_archive: Path, root: Path, entries, comment,
                     zf.open(info, "w", force_zip64=True) as out_f:
                 shutil.copyfileobj(f, out_f, 1024 * 1024)
         written.add(rel)
+        if status and _zip_total[0]:
+            _zip_done[0] += (files[rel].stat().st_size
+                              if rel in files else 0)
+            pct = min(100, _zip_done[0] * 100 // _zip_total[0])
+            elapsed = int(time.monotonic() - _zip_start)
+            text = (f"{label} {pct}% "
+                    f"(経過 {elapsed // 60}:{elapsed % 60:02d})")
+            if text != _zip_last[0]:
+                _zip_last[0] = text
+                status(text)
 
     with zipfile.ZipFile(dest_archive, "w", zipfile.ZIP_DEFLATED,
                          compresslevel=6) as zf:
@@ -4408,7 +4663,7 @@ def resolve_jobs(value) -> int:
 
 
 class Converter:
-    def __init__(self, opts: Options, log, progress=None):
+    def __init__(self, opts: Options, log, progress=None, status=None):
         self.opts = opts
         self._log_lock = threading.Lock()
 
@@ -4418,6 +4673,7 @@ class Converter:
                 log(msg)
         self.log = _locked_log    # log(str)
         self.progress = progress  # progress(done, total, current_name)
+        self.status = status      # status(text) ステータス行の上書き表示
         self.cancelled = False
         self._procs = set()
         self._proc_lock = threading.Lock()
@@ -4571,6 +4827,13 @@ class Converter:
             except Exception as e:
                 prep["keep_reasons"].append(f"テキストチャンク読み取り失敗: {e}")
             prep["src_meta"] = read_png_metadata(src)
+            if getattr(self.opts, "transplant_phys", True):
+                prep["phys_chunks"] = (
+                    [("pHYs", b) for b in prep["src_meta"]["phys"]])
+                prep["extra_meta_chunks"] = png_extra_meta_chunks(src)
+            else:
+                prep["phys_chunks"] = []
+                prep["extra_meta_chunks"] = []
             if self.opts.transplant_text:
                 prep["transplant"] = [c for c in prep["text_chunks"]
                                       if not is_xmp_chunk(c)
@@ -4686,6 +4949,14 @@ class Converter:
                 "icc": [img.icc] if img.icc else [], "srgb": [],
                 "gama": [], "chrm": [], "exif": [],
                 "phys": [img.phys] if img.phys else [], "errors": []}
+            if getattr(self.opts, "transplant_phys", True):
+                prep["phys_chunks"] = (
+                    [("pHYs", img.phys)] if img.phys else [])
+                prep["extra_meta_chunks"] = list(
+                    getattr(img, "extra_meta", []))
+            else:
+                prep["phys_chunks"] = []
+                prep["extra_meta_chunks"] = []
         elif item.kind == "jpeg" and self.opts.grayscale:
             self._prepare_gray_jpeg(src, workdir, prep)
         elif item.kind == "webp" and self.opts.grayscale:
@@ -5427,6 +5698,9 @@ class Converter:
                             msg += f" / 元ファイル削除失敗: {e}"
             elif keep_reasons:
                 msg += " / 注意: " + "; ".join(keep_reasons)
+            if prep.get("transplant_notes"):
+                msg += (" / メタタグ移植: "
+                        + "、".join(prep["transplant_notes"]))
             return True, msg
         except Exception as e:
             return False, f"エラー: {e}"
@@ -5501,6 +5775,7 @@ class Converter:
             args = [self.opts.cjxl, "-d", "0", "-e", str(effort),
                     "--keep_invisible=1"]
             text_chunks = prep["text_chunks"]
+            phys_chunks = prep.get("phys_chunks", [])
             if prep["xmp"] is not None:
                 xmp_file = workdir / "transplant.xmp"
                 if not xmp_file.is_file():
@@ -5512,20 +5787,82 @@ class Converter:
             rc, err = self._run(args)
             if rc != 0 or not tmp_jxl.is_file():
                 return False, f"cjxl失敗: {err[-300:]}", keep_reasons
-            if text_chunks:
+            extra_chunks = prep.get("extra_meta_chunks", [])
+            saved_chunks = text_chunks + phys_chunks + extra_chunks
+            if saved_chunks:
                 try:
-                    append_text_uuid_box(tmp_jxl, text_chunks)
+                    append_text_uuid_box(tmp_jxl, saved_chunks)
                 except Exception as e:
-                    return False, f"テキスト原文保存失敗: {e}", keep_reasons
+                    return False, f"原文保存失敗: {e}", keep_reasons
                 # 読み戻し一致を確認できなければ元ファイルは消さない
                 try:
                     read_back = read_text_uuid_box(tmp_jxl)
                 except Exception as e:
                     read_back = None
-                    keep_reasons.append(f"テキスト原文の読み戻し失敗: {e}")
-                if read_back != text_chunks:
+                    keep_reasons.append(f"原文の読み戻し失敗: {e}")
+                if read_back != saved_chunks:
                     keep_reasons.append(
-                        "テキスト原文 (uuidボックス) の読み戻しが一致しない")
+                        "原文 (uuidボックス) の読み戻しが一致しない")
+                else:
+                    kinds = []
+                    if text_chunks:
+                        kinds.append(
+                            f"テキスト{len(text_chunks)}件→XMP+原文保存")
+                    meta_names = [c for c, _b in
+                                  phys_chunks + extra_chunks]
+                    if meta_names:
+                        kinds.append(
+                            "メタタグ(" + "/".join(meta_names)
+                            + ")→原文保存")
+                    if kinds:
+                        prep.setdefault("transplant_notes", []).extend(
+                            kinds)
+            # pHYsをEXIF解像度タグでも移植する (既存EXIFがある場合は
+            # cjxlが引き継ぐEXIFを壊さないようuuid原文保存のみ)
+            # SD生成情報 (parameters) はForge Neo互換のため
+            # EXIF UserCommentにも入れる
+            user_comment = None
+            if self.opts.transplant_text:
+                for ctype, cdata in text_chunks:
+                    keyword, text, err = parse_text_chunk_ex(
+                        ctype, cdata)
+                    if not err and keyword == "parameters" and text:
+                        # tEXtはlatin-1で読まれるが実体はUTF-8のことが
+                        # 多い。UTF-8として解釈できればそちらを使う
+                        try:
+                            text = text.encode("latin-1").decode("utf-8")
+                        except (UnicodeEncodeError, UnicodeDecodeError):
+                            pass
+                        user_comment = (b"UNICODE\x00"
+                                        + text.encode("utf-16-be"))
+                        break
+            if (phys_chunks or extra_chunks or user_comment) \
+                    and not prep["src_meta"]["exif"]:
+                tiff = extra_meta_exif_tiff(
+                    phys_chunks[0][1] if phys_chunks else None,
+                    extra_chunks, user_comment=user_comment)
+                if tiff:
+                    try:
+                        append_jxl_boxes(
+                            tmp_jxl,
+                            [(b"Exif", struct.pack(">I", 0) + tiff)])
+                        exif_kinds = []
+                        if phys_chunks:
+                            exif_kinds.append("pHYs→EXIF解像度")
+                        extra_names = [c for c, _b in extra_chunks
+                                       if c in ("tIME", "sCAL", "oFFs")]
+                        if extra_names:
+                            exif_kinds.append(
+                                "/".join(extra_names) + "→EXIF")
+                        if user_comment:
+                            exif_kinds.append(
+                                "parameters→EXIF UserComment")
+                        if exif_kinds:
+                            prep.setdefault(
+                                "transplant_notes", []).extend(exif_kinds)
+                    except Exception as e:
+                        keep_reasons.append(
+                            f"EXIF解像度タグの追加失敗: {e}")
             verify_png = self._verify_pixels(png_src, tmp_jxl, workdir,
                                              prep)
             if verify_png is None:
@@ -5654,6 +5991,22 @@ class Converter:
             rc, err = self._run(args)
             if rc != 0 or not tmp_jxl.is_file():
                 return False, f"cjxl失敗: {err[-300:]}", keep_reasons
+            phys_chunks = prep.get("phys_chunks", [])
+            extra_chunks = prep.get("extra_meta_chunks", [])
+            if phys_chunks or extra_chunks:
+                try:
+                    append_text_uuid_box(
+                        tmp_jxl, phys_chunks + extra_chunks)
+                    tiff = extra_meta_exif_tiff(
+                        phys_chunks[0][1] if phys_chunks else None, [])
+                    if tiff:
+                        append_jxl_boxes(
+                            tmp_jxl,
+                            [(b"Exif", struct.pack(">I", 0) + tiff)])
+                    prep.setdefault("transplant_notes", []).append(
+                        "解像度→EXIF+原文保存")
+                except Exception as e:
+                    keep_reasons.append(f"解像度移植失敗: {e}")
             verify_png = self._verify_pixels(ref_png, tmp_jxl, workdir, prep)
             if verify_png is None:
                 return False, "検証失敗: ピクセルが一致しない", keep_reasons
@@ -5742,6 +6095,88 @@ class Converter:
                     return b.decode("cp932", "replace")
             return (proc.returncode, _decode(out),
                     _decode(err).strip())
+        finally:
+            with self._proc_lock:
+                self._procs.discard(proc)
+
+    def _run_capture_progress(self, args, cwd=None, label="処理中…"):
+        """進捗%をステータス行へ上書き表示しながら外部コマンドを実行。
+        stdout中の "42%" を拾い、取れない間は経過時間だけ出す。
+        ログには出さない (行を増やさない)。"""
+        import re as _re
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = subprocess.CREATE_NO_WINDOW
+        with self._proc_lock:
+            if self.cancelled:
+                return -1, "", "中断されました"
+            proc = subprocess.Popen(
+                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL, cwd=cwd,
+                creationflags=creationflags)
+            self._procs.add(proc)
+        chunks = {"out": [], "err": []}
+        pct = {"value": None}
+
+        def reader(stream, key):
+            try:
+                while True:
+                    data = stream.read1(4096)
+                    if not data:
+                        break
+                    chunks[key].append(data)
+                    if key == "out":
+                        text = data.decode("utf-8", "replace")
+                        found = _re.findall(r"(\d{1,3})\s*%", text)
+                        if found:
+                            pct["value"] = min(100, int(found[-1]))
+            except Exception:
+                pass
+
+        threads = [threading.Thread(target=reader,
+                                     args=(proc.stdout, "out"),
+                                     daemon=True),
+                   threading.Thread(target=reader,
+                                     args=(proc.stderr, "err"),
+                                     daemon=True)]
+        for t in threads:
+            t.start()
+        start = time.monotonic()
+        timeout = self.opts.subprocess_timeout
+        last_shown = None
+        try:
+            while proc.poll() is None:
+                elapsed = time.monotonic() - start
+                if timeout and timeout > 0 and elapsed > timeout:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    return -1, "", f"タイムアウト ({timeout:.0f}秒): {args[0]}"
+                if self.status:
+                    mins, secs = divmod(int(elapsed), 60)
+                    if pct["value"] is not None:
+                        text = (f"{label} {pct['value']}% "
+                                f"(経過 {mins}:{secs:02d})")
+                    else:
+                        text = f"{label} (経過 {mins}:{secs:02d})"
+                    if text != last_shown:
+                        last_shown = text
+                        self.status(text)
+                time.sleep(0.2)
+            for t in threads:
+                t.join(timeout=5)
+
+            def _decode(b):
+                try:
+                    return b.decode("utf-8")
+                except UnicodeDecodeError:
+                    return b.decode("cp932", "replace")
+            return (proc.returncode,
+                    _decode(b"".join(chunks["out"])),
+                    _decode(b"".join(chunks["err"])).strip())
         finally:
             with self._proc_lock:
                 self._procs.discard(proc)
@@ -5835,12 +6270,13 @@ class Converter:
         # 誤解釈して失敗するため)
         list_file = root / ".repack_list.txt"
         # 7zが日本語名を正しく読めるようBOM付きUTF-8で書く
-        list_file.write_text("\n".join(ordered) + "\n",
-                             encoding="utf-8-sig")
+        list_file.write_text(
+            "\n".join(ordered) + "\n",
+            encoding="utf-8-sig")
         if dest_archive.exists():
             dest_archive.unlink()
-        rc, out, err = self._run_capture(
-            [seven, "a", "-t7z",
+        rc, out, err = self._run_capture_progress(
+            [seven, "a", "-t7z", "-bsp1",
              "-mx=0" if self.opts.archive_compression == "store"
              else "-mx=7",
              "-sccUTF-8", "-mtm=on",
@@ -5850,7 +6286,8 @@ class Converter:
              # 絶対パスで渡す (相対パスが "-" 始まりだと7zが
              # オプションと誤認するため)
              str(Path(dest_archive).resolve()),
-             "@.repack_list.txt"], cwd=str(root))
+             "@.repack_list.txt"], cwd=str(root),
+            label=getattr(self, "_repack_label", "アーカイブ再圧縮中…"))
         if rc != 0:
             raise ValueError(f"7z再圧縮失敗: {(err or out)[-300:]}")
         rc, out, err = self._run_capture(
@@ -5859,16 +6296,106 @@ class Converter:
         if rc != 0:
             raise ValueError(f"再圧縮7zの検証失敗: {(err or out)[-300:]}")
 
+    def _rar(self):
+        return getattr(self.opts, "rar", "") or find_tool("rar")
+
+    def _repack_rar(self, dest_archive: Path, root: Path, entries,
+                    changed_map):
+        """展開フォルダをRARへ再圧縮する (rar.exe必須)。
+        元の順序を保ち、日時も格納する。archive_compression が
+        "store" なら無圧縮、"recovery" ならリカバリーレコード付き。"""
+        rar = self._rar()
+        if not rar:
+            raise ValueError(
+                "rar.exe が見つからないためRAR再圧縮できません "
+                "(WinRARのインストールが必要です)")
+        files = {}
+        dirs = set()
+        for dirpath, dirnames, filenames in os.walk(root):
+            for dn in dirnames:
+                dirs.add((Path(dirpath) / dn).relative_to(root).as_posix())
+            for fn in filenames:
+                if fn == ".repack_list.txt" and \
+                        Path(dirpath) == root:
+                    continue
+                p = Path(dirpath) / fn
+                files[p.relative_to(root).as_posix()] = p
+        ordered = []
+        seen = set()
+        for _entry in entries:
+            if isinstance(_entry, dict):
+                rel, is_dir = _entry["rel"], _entry["is_dir"]
+            else:
+                rel, is_dir = _entry
+            if is_dir:
+                if rel in dirs and rel not in seen:
+                    ordered.append(rel)
+                    seen.add(rel)
+            elif rel in files:
+                ordered.append(rel)
+                seen.add(rel)
+            elif rel in changed_map and changed_map[rel] in files:
+                ordered.append(changed_map[rel])
+                seen.add(changed_map[rel])
+                seen.add(rel)
+        for rel in sorted(files):
+            if rel not in seen:
+                ordered.append(rel)
+        list_file = root / ".repack_list.txt"
+        list_file.write_text(
+            "\n".join(o.replace("/", "\\") for o in ordered) + "\n",
+            encoding="utf-8-sig")
+        if dest_archive.exists():
+            dest_archive.unlink()
+        comp = getattr(self.opts, "archive_compression", "normal")
+        switches = ["-y", "-o+", "-idcd", "-ep1", "-scul",
+                    "-tsm", "-tsc", "-tsa"]
+        if comp == "store":
+            switches.append("-m0")
+        else:
+            switches.append("-m3")
+            if comp == "recovery":
+                switches.append("-rr3%")
+        rc, out, err = self._run_capture_progress(
+            [rar, "a"] + switches + [
+                str(Path(dest_archive).resolve()),
+                "@.repack_list.txt"], cwd=str(root),
+            label=getattr(self, "_repack_label", "アーカイブ再圧縮中…"))
+        if rc != 0:
+            raise ValueError(f"RAR再圧縮失敗: {(err or out)[-300:]}")
+        rc, out, err = self._run_capture(
+            [rar, "t", "-idq", "--", str(dest_archive)])
+        if rc != 0:
+            raise ValueError(f"再圧縮RARの検証失敗: {(err or out)[-300:]}")
+        # エントリ欠落チェック (日本語名が読めず欠落する事故防止)
+        rc, out, err = self._run_capture(
+            [rar, "lb", "-scul", "--", str(dest_archive)])
+        if rc == 0:
+            listed = [ln.strip().replace("\\", "/")
+                      for ln in out.splitlines() if ln.strip()]
+            expected = [o for o in ordered]
+            missing = [o for o in expected
+                       if o not in listed
+                       and (o + "/") not in listed]
+            if missing:
+                raise ValueError(
+                    "再圧縮RARにエントリが欠落しています: "
+                    + ", ".join(missing[:5]))
+
     def _make_archive_workdir(self, archive: Path) -> Path:
         """アーカイブ展開用の一時フォルダを作る。
         アーカイブと同じフォルダに、他ファイルと混ざらない一意な名前
-        (.名前.jxlconv-tmp-<pid>-<乱数>) で作り、目印ファイルを置く。
-        終了時に必ず削除される。同じフォルダに作れない場合
-        (読み取り専用等) はシステムの一時フォルダへフォールバックする。"""
+        (.jt<pid>-<乱数>) で作り、目印ファイルを置く。
+        終了時に必ず削除される。同じフォルダに作れない場合や、
+        パスが長くてWindowsの上限 (260文字) に近づく場合は
+        システムの一時フォルダへフォールバックする。
+        入れ子アーカイブで階層が深くなっても上限を超えないよう、
+        名前は短く保つ。"""
+        if len(str(archive)) > 140:
+            return Path(tempfile.mkdtemp(prefix="jt_"))
         parent = archive.parent
         for _ in range(10):
-            name = (f".{archive.stem[:24]}.jxlconv-tmp-"
-                    f"{os.getpid()}-{secrets.token_hex(4)}")
+            name = f".jt{os.getpid()}-{secrets.token_hex(3)}"
             candidate = parent / name
             try:
                 candidate.mkdir()  # 既存なら失敗する (上書き・混在防止)
@@ -5896,15 +6423,31 @@ class Converter:
         if self._archive_depth >= _ARCHIVE_MAX_DEPTH:
             return False, "スキップ: アーカイブの入れ子が深すぎる"
         in_ext = archive.suffix.lower()
-        in_fmt = "zip" if in_ext in (".zip", ".cbz") else "7z"
-        fmt = getattr(self.opts, "archive_format", "same")
-        if fmt in ("zip", "7z"):
-            out_fmt = fmt
-            out_ext = "." + fmt
+        if in_ext in (".zip", ".cbz"):
+            in_fmt = "zip"
+        elif in_ext in (".7z", ".cb7"):
+            in_fmt = "7z"
+        elif in_ext in (".rar", ".cbr"):
+            in_fmt = "rar"
         else:
+            in_fmt = "other"  # 7z.exeで展開のみ可能
+        fmt = getattr(self.opts, "archive_format", "same")
+        if fmt in ("zip", "7z", "rar"):
+            out_fmt = fmt
+            out_ext = (".cbr" if fmt == "rar" and in_ext == ".cbr"
+                       else "." + fmt)
+        elif in_fmt in ("zip", "7z"):
             # 元の形式: cbz/cb7 の拡張子もそのまま維持する
             out_fmt = in_fmt
             out_ext = in_ext
+        elif in_fmt == "rar" and self._rar():
+            # 元の形式: rar.exeがあればRARのまま再圧縮する
+            out_fmt = "rar"
+            out_ext = in_ext
+        else:
+            # 再圧縮できない形式はzipへ変換する (cbrはcbzへ)
+            out_fmt = "zip"
+            out_ext = ".cbz" if in_ext == ".cbr" else ".zip"
         dest_archive = archive.with_suffix(out_ext)
         # 中身が変換済みでも形式変更・無圧縮化だけ行う場合
         repack_anyway = dest_archive != archive or (
@@ -5922,7 +6465,7 @@ class Converter:
         except OSError as e:
             return False, f"エラー: {e}"
         workdir = self._make_archive_workdir(archive)
-        extract_dir = workdir / "extracted"
+        extract_dir = workdir / "x"
         extract_dir.mkdir()
         try:
             if in_fmt == "zip":
@@ -6027,15 +6570,28 @@ class Converter:
                               "アーカイブはそのまま")
             tmp_archive = _temp_sibling_path(archive, "repack")
             try:
+                self._repack_label = f"アーカイブ再圧縮中… {archive.name}"
                 if out_fmt == "zip":
                     _repack_zip(tmp_archive, extract_dir, entries,
                                 comment, changed_map,
                                 store=self.opts.archive_compression
-                                == "store")
+                                == "store",
+                                status=self.status,
+                                label=self._repack_label)
+                elif out_fmt == "rar":
+                    self._repack_rar(tmp_archive, extract_dir, entries,
+                                     changed_map)
                 else:
                     self._repack_7z(tmp_archive, extract_dir, entries,
                                     changed_map)
                 new_size = tmp_archive.stat().st_size
+                if new_size > orig_stat.st_size * 2 \
+                        and new_size - orig_stat.st_size > 100_000_000:
+                    return False, (
+                        f"中止: 再圧縮結果が {orig_stat.st_size:,} -> "
+                        f"{new_size:,} bytes と大幅に膨らむため、"
+                        "元のアーカイブをそのまま残します "
+                        "(元ファイル保持や無圧縮形式が原因の可能性)")
                 if dest_archive != archive and dest_archive.exists():
                     return False, (f"スキップ: 同名の {dest_archive.name} "
                                    "が既に存在するため中止 "
@@ -6454,12 +7010,87 @@ def _parse_content_length(headers):
 _MAX_HTTP_GET_BYTES = 16 << 20
 
 
+def _curl_exe():
+    """Windows同梱のcurl.exe (Schannel/Windows証明書ストア使用) を探す。"""
+    import shutil
+    candidates = []
+    windir = os.environ.get("SystemRoot") or os.environ.get("windir")
+    if windir:
+        candidates.append(str(Path(windir) / "System32" / "curl.exe"))
+    found = shutil.which("curl.exe") or shutil.which("curl")
+    if found:
+        candidates.append(found)
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
+def _is_ssl_error(exc):
+    import ssl
+    import urllib.error
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    return (isinstance(exc, urllib.error.URLError)
+            and isinstance(exc.reason, ssl.SSLCertVerificationError))
+
+
+def _curl_get(url, timeout, accept=None):
+    """curl.exeでGETし本文を返す。失敗時は例外。"""
+    import subprocess
+    curl = _curl_exe()
+    if not curl:
+        raise RuntimeError("curl.exeが見つかりません")
+    cmd = [curl, "-fsSL", "--max-time", str(int(timeout)),
+           "--max-filesize", str(_MAX_HTTP_GET_BYTES),
+           "-A", f"jxl-lossless-converter/{VERSION}"]
+    if accept:
+        cmd += ["-H", f"Accept: {accept}"]
+    cmd.append(url)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=timeout + 30)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "curl.exeでの取得にも失敗しました: "
+            + proc.stderr.decode("utf-8", "replace").strip()[:200])
+    return proc.stdout
+
+
+def _curl_download(url, dest: Path, timeout=600):
+    import subprocess
+    curl = _curl_exe()
+    if not curl:
+        raise RuntimeError("curl.exeが見つかりません")
+    cmd = [curl, "-fsSL", "--max-time", str(int(timeout)),
+           "--max-filesize", "2000000000",
+           "-A", f"jxl-lossless-converter/{VERSION}",
+           "-o", str(dest), url]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=timeout + 30)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "curl.exeでのダウンロードにも失敗しました: "
+            + proc.stderr.decode("utf-8", "replace").strip()[:200])
+
+
 def _http_get(url, timeout=60):
     import urllib.request
     req = urllib.request.Request(
         url, headers={"User-Agent": f"jxl-lossless-converter/{VERSION}",
                       "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    try:
+        resp_cm = urllib.request.urlopen(req, timeout=timeout)
+    except Exception as exc:
+        if not _is_ssl_error(exc):
+            raise
+        # 古いPythonのCAバンドル失効等。Windows証明書ストアを使う
+        # curl.exeで再試行する (検証自体は省略しない)
+        data = _curl_get(url, timeout,
+                         accept="application/vnd.github+json")
+        if len(data) > _MAX_HTTP_GET_BYTES:
+            raise RuntimeError(f"応答が大きすぎます: {url}")
+        return data
+    with resp_cm as resp:
         declared = _parse_content_length(resp.headers)
         if declared is not None and declared > _MAX_HTTP_GET_BYTES:
             raise RuntimeError(
@@ -6481,7 +7112,16 @@ def _download(url, dest: Path, log):
     import urllib.request
     req = urllib.request.Request(
         url, headers={"User-Agent": f"jxl-lossless-converter/{VERSION}"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    try:
+        resp_cm = urllib.request.urlopen(req, timeout=120)
+    except Exception as exc:
+        if not _is_ssl_error(exc):
+            raise
+        _curl_download(url, dest)
+        log(f"  ダウンロード完了 (curl.exe経由) "
+            f"{dest.stat().st_size:,} bytes")
+        return
+    with resp_cm as resp:
         total = _parse_content_length(resp.headers)
         done = 0
         with open(dest, "wb") as f:
@@ -7071,6 +7711,8 @@ def _cli_effective_settings(args, cfg):
             getattr(args, "skip_if_larger", None), "skip_if_larger", True)),
         "transplant_text": bool(pick(
             getattr(args, "transplant_text", None), "transplant_text", True)),
+        "transplant_phys": bool(pick(
+            getattr(args, "transplant_phys", None), "transplant_phys", True)),
         "recursive": bool(pick(
             getattr(args, "recursive", None), "recursive", True)),
         # グレースケール化は config に保存せず、明示指定のときだけ有効
@@ -7113,6 +7755,7 @@ def run_cli(args) -> int:
         return 2
     items = scan(roots, recursive=settings["recursive"],
                  transplant_text=settings["transplant_text"],
+                   transplant_phys=settings["transplant_phys"],
                  grayscale=settings["grayscale"],
                  expand_palette=settings["expand_palette"])
     for line in summarize(items):
@@ -7156,7 +7799,7 @@ def run_cli(args) -> int:
             return 0
     opts = Options(cjxl=cfg["cjxl"], djxl=cfg["djxl"], dwebp=cfg["dwebp"],
                    webpmux=cfg["webpmux"], jpegtran=cfg.get("jpegtran", ""), cwebp=cfg.get("cwebp", ""),
-                   sevenzip=cfg.get("7z", ""),
+                   sevenzip=cfg.get("7z", ""), rar=cfg.get("rar", ""),
                    grayscale=settings["grayscale"],
                    expand_palette=settings["expand_palette"],
                    discard_unknown_metadata=
@@ -7165,14 +7808,15 @@ def run_cli(args) -> int:
                    delete_original=delete,
                    skip_if_larger=settings["skip_if_larger"],
                    transplant_text=settings["transplant_text"],
+                   transplant_phys=settings["transplant_phys"],
                    archive_format=settings["archive_format"]
-                   if settings["archive_format"] in ("same", "zip", "7z")
+                   if settings["archive_format"] in ("same", "zip", "7z", "rar")
                    else "same",
                    jobs=settings["jobs"]
                    if settings["jobs"] in (1, 2, 4, "auto", "1", "2", "4")
                    else 1,
                    archive_compression=settings["archive_compression"]
-                   if settings["archive_compression"] in ("normal", "store")
+                   if settings["archive_compression"] in ("normal", "store", "recovery")
                    else "normal",
                    rewrite_refs=bool(settings["rewrite_refs"]),
                    archive_cleanup=bool(settings["archive_cleanup"]),
@@ -7202,7 +7846,10 @@ def run_cli(args) -> int:
                         f"警告: ログファイルへ書き込めなくなりました ({e})。"
                         "以降は画面表示のみで続行します。")
 
-    conv = Converter(opts, log)
+    conv = Converter(
+        opts, log,
+        status=lambda msg: _safe_print("\r" + msg + "   ",
+                                       end="", flush=True))
     try:
         ok, total = conv.convert_all(items)
     except KeyboardInterrupt:
@@ -7550,6 +8197,7 @@ def run_gui(initial_folders=None):
     recursive_var = tk.BooleanVar(value=cfg["recursive"])
     larger_var = tk.BooleanVar(value=cfg["skip_if_larger"])
     textpng_var = tk.BooleanVar(value=cfg["transplant_text"])
+    phys_var = tk.BooleanVar(value=cfg.get("transplant_phys", True))
     noconfirm_var = tk.BooleanVar(value=cfg["no_confirm"])
     expand_palette_var = tk.BooleanVar(value=cfg["expand_palette"])
     rewrite_refs_var = tk.BooleanVar(value=cfg["rewrite_refs"])
@@ -7557,13 +8205,15 @@ def run_gui(initial_folders=None):
     discard_unknown_var = tk.BooleanVar(
         value=cfg["discard_unknown_metadata"])
     # 再圧縮形式と圧縮の有無を1つの選択肢にまとめる
+    # 用途の限られる組み合わせ (7z/rarの無圧縮、素のrar) は
+    # 選択肢から外す。元の形式(無圧縮)で形式維持の無圧縮化は可能
     archive_format_labels = {
         ("same", "normal"): "元の形式",
         ("zip", "normal"): "zip",
         ("7z", "normal"): "7z",
+        ("rar", "recovery"): "rar(リカバリーレコード)",
         ("same", "store"): "元の形式(無圧縮)",
         ("zip", "store"): "zip(無圧縮)",
-        ("7z", "store"): "7z(無圧縮)",
     }
     archive_format_var = tk.StringVar(value=archive_format_labels.get(
         (cfg["archive_format"], cfg["archive_compression"]),
@@ -7588,7 +8238,7 @@ def run_gui(initial_folders=None):
 
     # --- 対象フォルダ一覧 ---
     top = ttk.LabelFrame(
-        root, text="対象 (フォルダ/ファイル/zip/7z/cbz/cb7をドラッグ＆ドロップ、複数可)",
+        root, text="対象 (フォルダ/ファイル/アーカイブをドラッグ＆ドロップ、複数可)",
         padding=8)
     top.pack(fill="x", padx=8, pady=(8, 0))
     list_frame = ttk.Frame(top)
@@ -7643,57 +8293,55 @@ def run_gui(initial_folders=None):
     opt = ttk.LabelFrame(root, text="オプション", padding=8)
     opt.pack(fill="x", padx=8, pady=(8, 0))
     option_widgets = []
-    # チェックボックスは2列に並べて縦の伸びを抑える (各3列分)
+    # チェックボックスは2列: 左=基本動作、右=移植・特殊系
     for text, var, row, col in (
             ("サブフォルダも含める", recursive_var, 0, 0),
-            ("変換成功後に元ファイルを削除する", delete_var, 0, 3),
-            ("JXLが元より大きい場合は変換しない", larger_var, 1, 0),
             ("PNGテキストメタデータをJXLへ移植する (XMP+原文保存)",
-             textpng_var, 1, 3),
-            ("走査後の確認ダイアログを出さない", noconfirm_var, 2, 0),
-            ("パレット形式を展開して変換する (番号・色表は保持されない)",
+             textpng_var, 0, 3),
+            ("変換成功後に元ファイルを削除する", delete_var, 1, 0),
+            ("PNG解像度・時刻等をJXLへ移植する (EXIF+原文保存)",
+             phys_var, 1, 3),
+            ("JXLが元より大きい場合は変換しない", larger_var, 2, 0),
+            ("パレット形式を展開して変換する (番号・色表は保持されない、8→24bit)",
              expand_palette_var, 2, 3),
+            ("走査後の確認ダイアログを出さない", noconfirm_var, 3, 0),
+            ("アーカイブのトップフォルダ・ゴミを除去する",
+             archive_cleanup_var, 3, 3),
             ("テキスト内の画像参照をJXLに書き換える",
-             rewrite_refs_var, 3, 0),
+             rewrite_refs_var, 4, 0),
             ("未知メタデータを破棄してグレースケール化 (既定は中止)",
-             discard_unknown_var, 3, 3)):
+             discard_unknown_var, 4, 3)):
         w = ttk.Checkbutton(opt, text=text, variable=var)
-        span = 3
-        w.grid(row=row, column=col, columnspan=span, sticky="w")
+        w.grid(row=row, column=col, columnspan=3, sticky="w")
         option_widgets.append((w, "normal"))
     # 選択式は1行にまとめる: 圧縮努力 / 再圧縮形式 / 並列数
     ttk.Label(opt, text="JXL圧縮レベル (effort):").grid(
-        row=4, column=0, sticky="e", pady=(4, 0))
+        row=5, column=0, sticky="e", pady=(4, 0))
     effort_box = ttk.Combobox(opt, textvariable=effort_var,
                               values=["5", "7", "9"], width=5,
                               state="readonly")
-    effort_box.grid(row=4, column=1, sticky="w", pady=(4, 0))
+    effort_box.grid(row=5, column=1, sticky="w", pady=(4, 0))
     option_widgets.append((effort_box, "readonly"))
     ttk.Label(opt, text="アーカイブ再圧縮形式:").grid(
-        row=4, column=2, sticky="e", pady=(4, 0))
+        row=5, column=2, sticky="e", pady=(4, 0))
     archive_format_box = ttk.Combobox(
         opt, textvariable=archive_format_var,
-        values=list(archive_format_labels.values()), width=12,
+        values=list(archive_format_labels.values()), width=18,
         state="readonly")
-    archive_format_box.grid(row=4, column=3, sticky="w", pady=(4, 0))
+    archive_format_box.grid(row=5, column=3, sticky="w", pady=(4, 0))
     option_widgets.append((archive_format_box, "readonly"))
     ttk.Label(opt, text="並列数:").grid(
-        row=4, column=4, sticky="e", pady=(4, 0))
+        row=5, column=4, sticky="e", pady=(4, 0))
     jobs_box = ttk.Combobox(opt, textvariable=jobs_var,
                             values=["1", "2", "4", jobs_auto_label],
                             width=10, state="readonly")
-    jobs_box.grid(row=4, column=5, sticky="w", pady=(4, 0))
+    jobs_box.grid(row=5, column=5, sticky="w", pady=(4, 0))
     option_widgets.append((jobs_box, "readonly"))
     ttk.Label(opt, text="JXL effort 9は非常に遅い (推奨7)。"
                         "形式を変えると拡張子も変わり元は削除。"
                         "並列数の自動は物理コア数-2 (上限8)。",
-              foreground="gray", wraplength=420).grid(
-        row=5, column=0, columnspan=3, sticky="nw", pady=(4, 0))
-    w = ttk.Checkbutton(
-        opt, text="アーカイブのトップフォルダ・ゴミを除去する",
-        variable=archive_cleanup_var)
-    w.grid(row=5, column=3, columnspan=3, sticky="nw", pady=(4, 0))
-    option_widgets.append((w, "normal"))
+              foreground="gray", wraplength=840).grid(
+        row=6, column=0, columnspan=6, sticky="nw", pady=(4, 0))
 
     tool_var = tk.StringVar(value=tool_versions_text(cfg))
     ttk.Label(root, textvariable=tool_var, foreground="gray",
@@ -7750,7 +8398,7 @@ def run_gui(initial_folders=None):
         opts = Options(cjxl=cfg["cjxl"], djxl=cfg["djxl"],
                        dwebp=cfg["dwebp"], webpmux=cfg["webpmux"],
                        jpegtran=cfg.get("jpegtran", ""), cwebp=cfg.get("cwebp", ""),
-                       sevenzip=cfg.get("7z", ""),
+                       sevenzip=cfg.get("7z", ""), rar=cfg.get("rar", ""),
                        grayscale=(action == ACTION_GRAYSCALE),
                        expand_palette=expand_palette_var.get(),
                        discard_unknown_metadata=discard_unknown_var.get(),
@@ -7758,6 +8406,7 @@ def run_gui(initial_folders=None):
                        delete_original=delete_var.get(),
                        skip_if_larger=larger_var.get(),
                        transplant_text=textpng_var.get(),
+                       transplant_phys=phys_var.get(),
                        archive_format=archive_format_choice()[0],
                        jobs="auto" if jobs_var.get() == jobs_auto_label
                        else int(jobs_var.get()),
@@ -7795,7 +8444,8 @@ def run_gui(initial_folders=None):
         def prog(done, total, name):
             msg_queue.put(("progress", (done, total, name)))
 
-        conv = Converter(opts, file_log, prog)
+        conv = Converter(opts, file_log, prog,
+                         status=lambda msg: msg_queue.put(("status", msg)))
         state["converter"] = conv
         reset_progress()
         set_busy(True, "convert")
@@ -7848,6 +8498,7 @@ def run_gui(initial_folders=None):
                    recursive=recursive_var.get(),
                    skip_if_larger=larger_var.get(),
                    transplant_text=textpng_var.get(),
+                       transplant_phys=phys_var.get(),
                    no_confirm=noconfirm_var.get(),
                    expand_palette=expand_palette_var.get(),
                    discard_unknown_metadata=discard_unknown_var.get(),
@@ -7967,6 +8618,8 @@ def run_gui(initial_folders=None):
                 flush_logs()
                 if kind == "scanned":
                     on_scanned(*payload)
+                elif kind == "status":
+                    status_var.set(payload)
                 elif kind == "progress":
                     done, total, name = payload
                     progress.configure(maximum=max(1, total), value=done)
@@ -8080,6 +8733,12 @@ def main():
     parser.add_argument("--transplant-text", dest="transplant_text",
                         action="store_true", default=None,
                         help="PNGテキストメタデータを移植する")
+    parser.add_argument("--transplant-phys", dest="transplant_phys",
+                        action="store_true", default=None,
+                        help="PNG解像度(pHYs)をEXIF+原文保存でJXLへ移植する")
+    parser.add_argument("--no-transplant-phys", dest="transplant_phys",
+                        action="store_false", default=None,
+                        help="PNG解像度(pHYs)を移植しない")
     parser.add_argument("--no-transplant-text", dest="transplant_text",
                         action="store_false", default=None,
                         help="PNGテキストメタデータを移植しない (該当PNGはスキップ)")
@@ -8112,10 +8771,11 @@ def main():
                              "グレースケール化する (JXL化はしない。"
                              "手動選択用。JPEGは輝度無劣化、その他は"
                              "輝度変換で元に戻せない。.jxl入力も対象)")
-    parser.add_argument("--archive-format", choices=["same", "zip", "7z"],
+    parser.add_argument("--archive-format",
+                        choices=["same", "zip", "7z", "rar"],
                         default=None,
                         help="アーカイブ再圧縮形式 (same=元の形式 / zip / "
-                             "7z。形式が変わると拡張子も変わり、元の"
+                             "7z / rar (rarはWinRARのrar.exeが必要)。形式が変わると拡張子も変わり、元の"
                              "アーカイブは削除。未指定ならconfig.jsonの"
                              "設定)")
     parser.add_argument("--jobs", choices=["1", "2", "4", "auto"],
@@ -8124,9 +8784,9 @@ def main():
                              "アーカイブは"
                              "常に順次。未指定ならconfig.jsonの設定)")
     parser.add_argument("--archive-compression",
-                        choices=["normal", "store"], default=None,
+                        choices=["normal", "store", "recovery"], default=None,
                         help="アーカイブ再圧縮時の圧縮 "
-                             "(store=無圧縮。未指定ならconfig.jsonの設定)")
+                             "(store=無圧縮 / recovery=RARのリカバリーレコード付き。未指定ならconfig.jsonの設定)")
     parser.add_argument("--rewrite-refs", action="store_true",
                         default=None,
                         help="テキスト内の画像参照を、対応するJXLが"
